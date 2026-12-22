@@ -21,6 +21,8 @@ enough (no x86/x64 split).
     CLSIDCheck.exe -s | --scan     # active: probe every candidate (starts the services)
     CLSIDCheck.exe -f | --first    # active: stop at the first ACTIVABLE
     CLSIDCheck.exe -c <clsid>...   # active: probe only the given CLSIDs
+    CLSIDCheck.exe -r | --replay   # passive: registry hint of the DCOM auth level (ReplayDetect proxy)
+    CLSIDCheck.exe -L | --list     # print candidate CLSIDs, one per line (for scripting)
     CLSIDCheck.exe -h | --help     # help
 
 Passive mode reads the registry and evaluates each AppID LaunchPermission against the
@@ -36,6 +38,20 @@ A `[+] ACTIVABLE` result passed both the service-startable and activation-allowe
 for your token. Run it in the same context as the relay. The authentication level
 (whether it is relayable to LDAP) still has to be confirmed at the relay or with
 OleViewDotNet.
+
+### Replay hint (`-r`)
+
+The real predictor of a winning CLSID is the authentication level negotiated when the
+service authenticates back: if integrity is requested (the `ReplayDetect` GSS flag), the
+relayed `ldap_modify` is rejected with `LDAP_OPERATIONS_ERROR` because the relayer has no
+session subkey to sign it. That flag is only visible at the relay.
+
+`-r` reads a best-effort proxy from the registry: the DCOM `AuthenticationLevel` under the
+AppID, else the machine default `LegacyAuthenticationLevel`. Level `>= 5` (PKT_INTEGRITY)
+is flagged `[-]` (integrity likely, likely loser); below `5` is `[+]` (no integrity,
+candidate); absent is `[~]` (set in code, test it). It is a hint, not a verdict: a service
+that sets its level in `CoInitializeSecurity` overrides the registry. Confirm with KrbRelay
+or `Find-Winner.ps1`, which uses the relay itself as the oracle.
 
 ## Warning
 

@@ -7,6 +7,10 @@
 // -s / --scan   : ACTIVE. Live-probe every candidate with CoCreateInstance (starts the services).
 // -f / --first  : ACTIVE, stop at the first ACTIVABLE.
 // -c <clsid...> : ACTIVE probe of the given CLSIDs only.
+// -r / --replay : PASSIVE. Reads the DCOM AuthenticationLevel from the registry as a best-effort proxy
+//   for ReplayDetect: level >= PKT_INTEGRITY (5) means integrity is likely requested, so the relayed
+//   modify likely fails. The real level is often set in the service code via CoInitializeSecurity and is
+//   visible ONLY at the relay, so this is a hint, never a verdict. Starts NOTHING.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -176,6 +180,42 @@ class CLSIDCheck {
         Console.WriteLine("Legend: [+] launch allowed  [~] default/unknown ACL (test it)  [-] launch denied");
     }
 
+    // ---------- passive: authentication-level registry hint (ReplayDetect proxy) ----------
+    // RPC_C_AUTHN_LEVEL names, indexed by value (1..6).
+    static readonly string[] LvlName = { "", "NONE", "CONNECT", "CALL", "PKT", "PKT_INTEGRITY", "PKT_PRIVACY" };
+
+    static int? RegDword(string path, string name) {
+        using (var k = Registry.LocalMachine.OpenSubKey(path)) {
+            var v = k == null ? null : k.GetValue(name);
+            return v is int ? (int?)(int)v : null;
+        }
+    }
+
+    // level >= PKT_INTEGRITY (5) => integrity likely => ReplayDetect probable => the relayed write likely
+    // fails. A service that sets its level in CoInitializeSecurity overrides this, so it is only a hint.
+    static void ReplayHint() {
+        int? def = RegDword(@"SOFTWARE\Microsoft\Ole", "LegacyAuthenticationLevel");
+        Console.WriteLine("CLSID                                  Service              Auth level (registry hint, NOT the real ReplayDetect)");
+        foreach (var c in Candidates()) {
+            int? appLvl = RegDword(@"SOFTWARE\Classes\AppID\" + c.AppId, "AuthenticationLevel");
+            int? eff = appLvl ?? def;
+            string src = appLvl.HasValue ? "AppID" : "Ole default";
+            char mark; string label;
+            if (!eff.HasValue) {
+                mark = '~'; label = "no AuthenticationLevel in registry: set in code, test at the relay";
+            } else {
+                string n = eff.Value >= 1 && eff.Value <= 6 ? LvlName[eff.Value] : eff.Value.ToString();
+                if (eff.Value >= 5) { mark = '-'; label = n + " (" + eff.Value + ") from " + src + ": integrity likely (ReplayDetect) -> likely loser"; }
+                else { mark = '+'; label = n + " (" + eff.Value + ") from " + src + ": no integrity -> candidate"; }
+            }
+            Console.WriteLine("[{0}] {1}  {2,-18}  {3}", mark, c.Clsid, c.Service, label);
+        }
+        Console.WriteLine();
+        Console.WriteLine("Hint only: the real ReplayDetect is negotiated at activation (often via CoInitializeSecurity");
+        Console.WriteLine("in the service code) and is visible ONLY at the relay. Confirm with KrbRelay / Find-Winner.ps1.");
+        Console.WriteLine("Legend: [+] no integrity (candidate)  [-] integrity likely (loser)  [~] not in registry (test it)");
+    }
+
     // ---------- active: live activation probe ----------
     static int TryActivate(Guid clsid) {
         Guid iid = new Guid("00000000-0000-0000-C000-000000000046"); // IID_IUnknown
@@ -240,6 +280,7 @@ class CLSIDCheck {
         Console.WriteLine("  CLSIDCheck.exe -s|--scan       active: probe every candidate (starts the services)");
         Console.WriteLine("  CLSIDCheck.exe -f|--first      active: stop at the first ACTIVABLE");
         Console.WriteLine("  CLSIDCheck.exe -c <clsid>...   active: probe only the given CLSIDs");
+        Console.WriteLine("  CLSIDCheck.exe -r|--replay     passive: registry hint of the DCOM auth level (ReplayDetect proxy), starts nothing");
         Console.WriteLine("  CLSIDCheck.exe -L|--list       print candidate CLSIDs, one per line (for scripting)");
         Console.WriteLine("  CLSIDCheck.exe -h|--help       this help");
     }
@@ -248,6 +289,7 @@ class CLSIDCheck {
         if (args.Length == 0) { Passive(); return; }
         switch (args[0]) {
             case "-h": case "--help": Usage(); return;
+            case "-r": case "--replay": ReplayHint(); return;
             case "-L": case "--list": List(); return;
             case "-s": case "--scan": Active(CandidateClsids(), false); return;
             case "-f": case "--first": Active(CandidateClsids(), true); return;
