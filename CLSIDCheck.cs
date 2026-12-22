@@ -1,37 +1,25 @@
 // CLSIDCheck.cs : csc /nologo CLSIDCheck.cs
-// Teste l'activation locale des CLSID service-backed sans relayer (declencheur KrbRelay : CoGetInstanceFromIStorage).
+// Teste l'activation des CLSID service-backed via CoCreateInstance(CLSCTX_LOCAL_SERVER) : demarre le
+// service hote (SYSTEM) et renvoie le vrai HRESULT (desactive / acces refuse / succes), sans relayer.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 class CLSIDCheck {
-    [StructLayout(LayoutKind.Sequential)]
-    struct MULTI_QI { public IntPtr pIID; public IntPtr pItf; public int hr; }
-
     [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr p, uint coInit);
     [DllImport("ole32.dll")] static extern int CoInitializeSecurity(
         IntPtr sd, int cAuth, IntPtr asAuth, IntPtr r1, uint authn, uint imp, IntPtr authList, uint cap, IntPtr r3);
-    [DllImport("ole32.dll")] static extern int CreateILockBytesOnHGlobal(IntPtr h, bool del, out IntPtr lb);
-    [DllImport("ole32.dll")] static extern int StgCreateDocfileOnILockBytes(IntPtr lb, uint mode, uint r, out IntPtr stg);
-    [DllImport("ole32.dll")] static extern int CoGetInstanceFromIStorage(
-        IntPtr info, ref Guid clsid, IntPtr outer, uint ctx, IntPtr stg, uint count, [In,Out] MULTI_QI[] res);
+    [DllImport("ole32.dll")] static extern int CoCreateInstance(
+        ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, out IntPtr ppv);
 
-    const uint STGM = 0x1012;              // CREATE | READWRITE | SHARE_EXCLUSIVE
     const uint CLSCTX_LOCAL_SERVER = 0x4;
 
     static int TryActivate(Guid clsid) {
-        IntPtr lb, stg;
-        int hr = CreateILockBytesOnHGlobal(IntPtr.Zero, true, out lb);
-        if (hr < 0) return hr;
-        hr = StgCreateDocfileOnILockBytes(lb, STGM, 0, out stg);
-        if (hr < 0) { Marshal.Release(lb); return hr; }
-        IntPtr pIID = Marshal.AllocHGlobal(16);
-        Marshal.Copy(new Guid("00000000-0000-0000-C000-000000000046").ToByteArray(), 0, pIID, 16);
-        var qi = new MULTI_QI[1]; qi[0].pIID = pIID;
-        hr = CoGetInstanceFromIStorage(IntPtr.Zero, ref clsid, IntPtr.Zero, CLSCTX_LOCAL_SERVER, stg, 1, qi);
-        if (qi[0].pItf != IntPtr.Zero) Marshal.Release(qi[0].pItf);
-        Marshal.FreeHGlobal(pIID); Marshal.Release(stg); Marshal.Release(lb);
+        Guid iid = new Guid("00000000-0000-0000-C000-000000000046"); // IID_IUnknown
+        IntPtr ppv;
+        int hr = CoCreateInstance(ref clsid, IntPtr.Zero, CLSCTX_LOCAL_SERVER, ref iid, out ppv);
+        if (ppv != IntPtr.Zero) Marshal.Release(ppv);
         return hr;
     }
 
