@@ -21,6 +21,7 @@ enough (no x86/x64 split).
     CLSIDCheck.exe -s | --scan     # active: probe every candidate (starts the services)
     CLSIDCheck.exe -f | --first    # active: stop at the first ACTIVABLE
     CLSIDCheck.exe -c <clsid>...   # active: probe only the given CLSIDs
+    CLSIDCheck.exe -ra [clsid]...  # active: read the negotiated auth level (ReplayDetect) per candidate
     CLSIDCheck.exe -r | --replay   # passive: registry hint of the DCOM auth level (ReplayDetect proxy)
     CLSIDCheck.exe -L | --list     # print candidate CLSIDs, one per line (for scripting)
     CLSIDCheck.exe -h | --help     # help
@@ -47,11 +48,22 @@ relayed `ldap_modify` is rejected with `LDAP_OPERATIONS_ERROR` because the relay
 session subkey to sign it. That flag is only visible at the relay.
 
 `-r` reads a best-effort proxy from the registry: the DCOM `AuthenticationLevel` under the
-AppID, else the machine default `LegacyAuthenticationLevel`. Level `>= 5` (PKT_INTEGRITY)
-is flagged `[-]` (integrity likely, likely loser); below `5` is `[+]` (no integrity,
-candidate); absent is `[~]` (set in code, test it). It is a hint, not a verdict: a service
-that sets its level in `CoInitializeSecurity` overrides the registry. Confirm with KrbRelay
-or `Find-Winner.ps1`, which uses the relay itself as the oracle.
+AppID, else the machine default `LegacyAuthenticationLevel`. It prints only the no-integrity
+candidates (level `< 5`, e.g. CONNECT) and hides the rest. It is a hint, and a partial one:
+most services set their level in `CoInitializeSecurity`, which is invisible in the registry,
+so an empty or short list means nothing. The real `ReplayDetect` shows only at the relay.
+Confirm with KrbRelay or `Find-Winner.ps1`, which uses the relay itself as the oracle.
+
+### Negotiated auth level (`-ra`)
+
+`-ra` is the active, more reliable local read. It activates each candidate and calls
+`CoQueryProxyBlanket` on the proxy to read the authentication level actually negotiated with
+the service, which reflects the service's own `CoInitializeSecurity` (invisible to `-r`).
+The client floor is CONNECT, so the level is `max(CONNECT, server requirement)`: `>= 5`
+(PKT_INTEGRITY) is flagged `[-]` (integrity, ReplayDetect, likely loser), below is `[+]`
+(no integrity, likely winner). It starts the services, so run it against a snapshot, and it
+is still an approximation (inbound vs outbound, dynamic cloaking). The relay stays the ground
+truth; confirm with `Find-Winner.ps1`.
 
 ## Warning
 

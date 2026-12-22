@@ -7,6 +7,9 @@
 // -s / --scan   : ACTIVE. Live-probe every candidate with CoCreateInstance (starts the services).
 // -f / --first  : ACTIVE, stop at the first ACTIVABLE.
 // -c <clsid...> : ACTIVE probe of the given CLSIDs only.
+// -ra / --authlevel : ACTIVE. Activates each candidate and reads the negotiated auth level via
+//   CoQueryProxyBlanket: level >= PKT_INTEGRITY (5) means ReplayDetect likely (loser), below means
+//   candidate. Closer than -r but still an approximation; starts the services.
 // -r / --replay : PASSIVE. Reads the DCOM AuthenticationLevel from the registry as a best-effort proxy
 //   for ReplayDetect: level >= PKT_INTEGRITY (5) means integrity is likely requested, so the relayed
 //   modify likely fails. The real level is often set in the service code via CoInitializeSecurity and is
@@ -24,6 +27,10 @@ class CLSIDCheck {
         IntPtr sd, int cAuth, IntPtr asAuth, IntPtr r1, uint authn, uint imp, IntPtr authList, uint cap, IntPtr r3);
     [DllImport("ole32.dll")] static extern int CoCreateInstance(
         ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, out IntPtr ppv);
+    [DllImport("ole32.dll")] static extern int CoQueryProxyBlanket(
+        IntPtr proxy, out uint authnSvc, out uint authzSvc, out IntPtr serverPrincName,
+        out uint authnLevel, out uint impLevel, out IntPtr authInfo, out uint caps);
+    [DllImport("ole32.dll")] static extern void CoTaskMemFree(IntPtr p);
 
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -195,25 +202,24 @@ class CLSIDCheck {
     // fails. A service that sets its level in CoInitializeSecurity overrides this, so it is only a hint.
     static void ReplayHint() {
         int? def = RegDword(@"SOFTWARE\Microsoft\Ole", "LegacyAuthenticationLevel");
-        Console.WriteLine("CLSID                                  Service              Auth level (registry hint, NOT the real ReplayDetect)");
+        Console.WriteLine("CLSID                                  Service              Auth level (registry, no integrity)");
+        int found = 0;
         foreach (var c in Candidates()) {
             int? appLvl = RegDword(@"SOFTWARE\Classes\AppID\" + c.AppId, "AuthenticationLevel");
             int? eff = appLvl ?? def;
+            // Only no-integrity candidates: level < PKT_INTEGRITY (5). Everything else (integrity, or set in
+            // code with no registry value) is hidden; those are not reliably relayable from the registry.
+            if (!eff.HasValue || eff.Value >= 5) continue;
+            string n = eff.Value >= 1 && eff.Value <= 6 ? LvlName[eff.Value] : eff.Value.ToString();
             string src = appLvl.HasValue ? "AppID" : "Ole default";
-            char mark; string label;
-            if (!eff.HasValue) {
-                mark = '~'; label = "no AuthenticationLevel in registry: set in code, test at the relay";
-            } else {
-                string n = eff.Value >= 1 && eff.Value <= 6 ? LvlName[eff.Value] : eff.Value.ToString();
-                if (eff.Value >= 5) { mark = '-'; label = n + " (" + eff.Value + ") from " + src + ": integrity likely (ReplayDetect) -> likely loser"; }
-                else { mark = '+'; label = n + " (" + eff.Value + ") from " + src + ": no integrity -> candidate"; }
-            }
-            Console.WriteLine("[{0}] {1}  {2,-18}  {3}", mark, c.Clsid, c.Service, label);
+            Console.WriteLine("[+] {0}  {1,-18}  {2} ({3}) from {4}", c.Clsid, c.Service, n, eff.Value, src);
+            found++;
         }
         Console.WriteLine();
-        Console.WriteLine("Hint only: the real ReplayDetect is negotiated at activation (often via CoInitializeSecurity");
-        Console.WriteLine("in the service code) and is visible ONLY at the relay. Confirm with KrbRelay / Find-Winner.ps1.");
-        Console.WriteLine("Legend: [+] no integrity (candidate)  [-] integrity likely (loser)  [~] not in registry (test it)");
+        if (found == 0)
+            Console.WriteLine("No registry-visible no-integrity candidate: the level is set in code for all of them.");
+        Console.WriteLine("Registry hint only, and partial: most services set the level in CoInitializeSecurity, which");
+        Console.WriteLine("is invisible here. The real ReplayDetect shows only at the relay. Confirm with Find-Winner.ps1.");
     }
 
     // ---------- active: live activation probe ----------
@@ -265,6 +271,37 @@ class CLSIDCheck {
         Console.WriteLine("Legend: [+] strong candidate  [~] candidate to test  [-] out. Confirm the auth level at the relay.");
     }
 
+    // Active: activate each candidate, then read the negotiated authentication level on its proxy with
+    // CoQueryProxyBlanket. Our client floor is CONNECT (2, set in InitCom), so the level returned is
+    // max(2, server requirement): >= 5 means the server forces integrity (ReplayDetect) and the relayed
+    // write will likely fail; < 5 means no integrity and it is a likely winner. Starts the services.
+    static void ActiveAuth(IEnumerable<string> clsids) {
+        InitCom();
+        Console.WriteLine("CLSID                                  Negotiated auth level (active, services started)");
+        Guid iid = new Guid("00000000-0000-0000-C000-000000000046"); // IID_IUnknown
+        foreach (var s in clsids) {
+            Guid g; if (!Guid.TryParse(s, out g)) continue;
+            IntPtr ppv;
+            int hr = CoCreateInstance(ref g, IntPtr.Zero, CLSCTX_LOCAL_SERVER, ref iid, out ppv);
+            if (hr < 0 || ppv == IntPtr.Zero) {
+                char m; string l; Classify(hr, out m, out l);
+                Console.WriteLine("[{0}] {1}  {2} (0x{3:X8})", m, g, l, (uint)hr);
+                continue;
+            }
+            uint asvc, azsvc, lvl, imp, caps; IntPtr spn, ai;
+            int qhr = CoQueryProxyBlanket(ppv, out asvc, out azsvc, out spn, out lvl, out imp, out ai, out caps);
+            if (spn != IntPtr.Zero) CoTaskMemFree(spn);
+            Marshal.Release(ppv);
+            if (qhr < 0) { Console.WriteLine("[~] {0}  ACTIVABLE, blanket query failed (0x{1:X8})", g, (uint)qhr); continue; }
+            string n = lvl >= 1 && lvl <= 6 ? LvlName[lvl] : lvl.ToString();
+            if (lvl >= 5) Console.WriteLine("[-] {0}  {1} ({2}): integrity (ReplayDetect) -> likely loser", g, n, lvl);
+            else          Console.WriteLine("[+] {0}  {1} ({2}): no integrity -> likely WINNER", g, n, lvl);
+        }
+        Console.WriteLine();
+        Console.WriteLine("Level read locally via CoQueryProxyBlanket: closer than the registry, still an approximation");
+        Console.WriteLine("(inbound vs outbound, dynamic cloaking). The relay is ground truth: confirm with Find-Winner.ps1.");
+    }
+
     static IEnumerable<string> CandidateClsids() {
         foreach (var c in Candidates()) yield return c.Clsid;
     }
@@ -280,6 +317,7 @@ class CLSIDCheck {
         Console.WriteLine("  CLSIDCheck.exe -s|--scan       active: probe every candidate (starts the services)");
         Console.WriteLine("  CLSIDCheck.exe -f|--first      active: stop at the first ACTIVABLE");
         Console.WriteLine("  CLSIDCheck.exe -c <clsid>...   active: probe only the given CLSIDs");
+        Console.WriteLine("  CLSIDCheck.exe -ra [clsid]...  active: read the negotiated auth level (ReplayDetect) per candidate");
         Console.WriteLine("  CLSIDCheck.exe -r|--replay     passive: registry hint of the DCOM auth level (ReplayDetect proxy), starts nothing");
         Console.WriteLine("  CLSIDCheck.exe -L|--list       print candidate CLSIDs, one per line (for scripting)");
         Console.WriteLine("  CLSIDCheck.exe -h|--help       this help");
@@ -289,6 +327,10 @@ class CLSIDCheck {
         if (args.Length == 0) { Passive(); return; }
         switch (args[0]) {
             case "-h": case "--help": Usage(); return;
+            case "-ra": case "--authlevel":
+                if (args.Length > 1) { var r = new List<string>(args); r.RemoveAt(0); ActiveAuth(r); }
+                else ActiveAuth(CandidateClsids());
+                return;
             case "-r": case "--replay": ReplayHint(); return;
             case "-L": case "--list": List(); return;
             case "-s": case "--scan": Active(CandidateClsids(), false); return;
